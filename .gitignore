@@ -1,0 +1,35 @@
+# 虚拟环境
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+
+# 构建产物
+build/
+dist/
+*.egg-info/
+*.egg
+.apk
+.sha1
+
+# 本地数据库和缓存
+*.db
+*.sqlite
+*.sqlite3
+.wrangler/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# 系统
+.DS_Store
+Thumbs.db
+
+# 日志
+*.log

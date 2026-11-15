@@ -1,0 +1,14 @@
+name = "oleander-chat-x"
+main = "src/index.js"
+compatibility_date = "2026-11-14"
+
+[[kv_namespaces]]
+binding = "KV"
+id = "2b8f08ef5b0d4cdd934ee47ff10bce39"
+
+[durable_objects]
+bindings = [{ name = "DO", class_name = "Hub" }]
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Hub"]
