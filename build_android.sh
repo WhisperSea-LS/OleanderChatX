@@ -28,6 +28,12 @@ command -v flutter >/dev/null || { echo "找不到 flutter，检查 FLUTTER_BIN=
 cd "$PROJECT_DIR"
 LOG="$(mktemp)"
 
+# 国内网络访问 dl.google.com / repo.maven.apache.org 经常超时（Read timed out），
+# 导致 media_kit_libs_android_video 等插件解析 AGP 失败。flet build apk 内部会先
+# 跑一次 gradle，所以镜像补丁必须在此之前打到 pub-cache 里的插件上。
+echo "==> [0/3] 给 Gradle 打国内镜像补丁"
+python3 "$PROJECT_DIR/extras/patch_gradle_mirrors.py"
+
 echo "==> [1/3] flet build apk (打包 Python 应用并生成 Flutter 工程)"
 # 第一次必然因为缺 desugaring 失败，这是预期的；别的错误则直接停下
 if ! flet build apk -v 2>&1 | tee "$LOG"; then
@@ -41,6 +47,10 @@ fi
 
 echo "==> [2/3] 给 Flutter 工程打通知插件补丁"
 flet-android-notifications-patch --project-root build/flutter
+
+# flet build apk 会重建 build/flutter/android/*，把镜像补丁重新打一遍
+echo "==> [2.5/3] 重新打国内镜像补丁(flet build 已重建 android 目录)"
+python3 "$PROJECT_DIR/extras/patch_gradle_mirrors.py"
 
 echo "==> [3/3] flutter build apk ($ARCH)"
 export SERIOUS_PYTHON_SITE_PACKAGES="$PROJECT_DIR/build/site-packages"

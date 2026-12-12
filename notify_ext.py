@@ -8,6 +8,10 @@ Linux   : 直接用 D-Bus 实现 StatusNotifierItem 托盘(KDE/Plasma 左键、�
           (不用 pystray：它的 appindicator 后端没实现 Activate，左键无效；xorg 后端在 Plasma 上闪烁)
 
 安全兜底：托盘没能成功创建时，不拦截关闭窗口(点 X 就是退出)，避免窗口藏起来后找不回。
+
+托盘 / 通知图标：所有桌面平台统一读 assets/icon.png，也就是 pyproject.toml 里
+flet build 用来生成 iOS/Android/macOS/Windows/Linux/Web 应用图标的同一张源图，
+不新增任何资源文件。找不到或读失败时回退到内置青色圆环，保证托盘始终可用。
 """
 import asyncio
 import json
@@ -46,22 +50,128 @@ def log(*a):
 FG_ID = 1  # Android 前台服务通知 id（不能为 0）
 
 
-# ====================================================================== Linux: StatusNotifierItem
-def _icon_pixmap(size: int = 48) -> list:
-    """纯 Python 画一个青色圆形图标，返回 SNI 的 IconPixmap(ARGB32, 网络字节序)。"""
+# ====================================================================== 图标资源 (assets/icon.png)
+# flet build 会把整个 assets/ 目录原样带进构建产物，所以运行时能直接复用 icon.png，
+# 不需要再放一张 tray.png，也不需要改 pyproject.toml 或加依赖（pillow 已在依赖里）。
+ICON_BASENAME = "icon.png"
+ICON_ENV = "OLEANDER_TRAY_ICON"  # 想临时换图：设这个环境变量指向任意 PNG
+ICON_SIZES = (48, 64)           # Linux SNI 同时提供两种尺寸；第一个(48)是主尺寸
+TRAY_IMAGE_SIZE = 64            # Windows pystray 图标边长
+
+_icon_path_cache: str | None = None  # None = 还没找过；"" = 找过但没找到
+
+
+def _icon_path() -> str:
+    """定位 assets/icon.png，结果缓存。覆盖开发环境与 Flet 打包后的各种目录布局。"""
+    global _icon_path_cache
+    if _icon_path_cache is not None:
+        return _icon_path_cache
+
+    candidates: list[str] = []
+    override = os.environ.get(ICON_ENV, "").strip()
+    if override:
+        candidates.append(override)
+
+    here = os.path.dirname(os.path.abspath(__file__))
+    roots: list[str] = []
+    for key in ("FLET_ASSETS_DIR", "FLET_APP_STORAGE_DATA", "FLET_APP_STORAGE_TEMP"):
+        v = os.environ.get(key, "").strip()
+        if v:
+            roots.append(v)
+    roots += [
+        here,                                              # 源码目录（src/）
+        os.path.dirname(here),                             # 项目根
+        os.getcwd(),                                       # Flet 桌面运行时 cwd 通常是 app 根
+        os.path.dirname(os.path.abspath(sys.executable)),  # 打包后的可执行文件旁
+        os.path.dirname(os.path.abspath(sys.argv[0])) if sys.argv else "",
+        getattr(sys, "_MEIPASS", "") or "",                # PyInstaller 解包目录
+    ]
+    for r in roots:
+        if not r:
+            continue
+        candidates += [
+            os.path.join(r, "assets", ICON_BASENAME),       # 打包后 / Flet 默认 assets_dir
+            os.path.join(r, ICON_BASENAME),
+            os.path.join(r, "src", "assets", ICON_BASENAME),  # pyproject 注释里的源图位置
+        ]
+
+    seen = set()
+    for c in candidates:
+        c = os.path.abspath(c)
+        if c in seen:
+            continue
+        seen.add(c)
+        try:
+            if os.path.isfile(c) and os.path.getsize(c) > 0:
+                _icon_path_cache = c
+                log("tray icon:", c)
+                return c
+        except OSError:
+            continue
+
+    _icon_path_cache = ""
+    log("tray icon: 未找到 assets/icon.png，回退内置图标")
+    return ""
+
+
+def _fallback_rgba(size: int) -> list:
+    """找不到图时的兜底：保持旧版那个青色圆环 + 白心，纯 Python 不依赖 pillow。"""
     c = (size - 1) / 2
     r_out, r_in = size / 2 - 1, size / 6
-    buf = bytearray()
+    out = []
     for y in range(size):
         for x in range(size):
             d2 = (x - c) ** 2 + (y - c) ** 2
             if d2 <= r_in**2:
-                buf += bytes((255, 255, 255, 255))
+                out.append((255, 255, 255, 255))
             elif d2 <= r_out**2:
-                buf += bytes((255, 0, 150, 136))
+                out.append((0, 150, 136, 255))
             else:
-                buf += bytes((0, 0, 0, 0))
-    return [[size, size, bytes(buf)]]
+                out.append((0, 0, 0, 0))
+    return out
+
+
+def _icon_rgba(size: int) -> list:
+    """读 assets/icon.png 缩成 size×size 的 (r,g,b,a) 序列；任何异常都回退内置图。"""
+    p = _icon_path()
+    if p:
+        try:
+            from PIL import Image
+
+            with Image.open(p) as src:
+                img = src.convert("RGBA")
+                if img.size != (size, size):
+                    # Pillow 9.1 起常量挪到 Image.Resampling，10 移除了 Image.LANCZOS
+                    resample = getattr(
+                        getattr(Image, "Resampling", Image), "LANCZOS", 1
+                    )
+                    img = img.resize((size, size), resample)
+                return list(img.getdata())
+        except Exception as e:
+            print("[tray] 读取 assets/icon.png 失败，回退内置图标：", repr(e))
+    return _fallback_rgba(size)
+
+
+def _notify_icon() -> str:
+    """freedesktop Notifications 的 app_icon / notify-send -i。
+
+    规范允许 icon name 或文件 URI，实测 KDE Plasma、GNOME 也都接受绝对路径
+    （notify-send -i /abs/path 走的就是同一条 D-Bus 调用），这里直接给绝对路径。
+    """
+    return _icon_path()
+
+
+# ====================================================================== Linux: StatusNotifierItem
+def _icon_pixmap(size: int = 48) -> list:
+    """SNI 的 IconPixmap: a(iiay)。注意像素是 ARGB + 网络字节序，不是 PNG 的 RGBA。"""
+    sizes = [size] + [x for x in ICON_SIZES if x != size]
+    out = []
+    for s in sizes:
+        buf = bytearray()
+        for r, g, b, a in _icon_rgba(s):
+            buf += bytes((a, r, g, b))  # A,R,G,B：顺序写反颜色会整体偏色
+        out.append([s, s, bytes(buf)])
+    return out
 
 
 if HAS_DBUS:
@@ -270,7 +380,7 @@ class _LinuxTray:
             nid = await self._notif.call_notify(
                 APP_NAME,
                 self._nid.get(acc, 0),  # replaces_id
-                "",  # 图标
+                _notify_icon(),  # 图标：assets/icon.png 的绝对路径；找不到时为 ""
                 acc,
                 text,
                 ["default", "打开"],  # 'default' = 点击通知本体
@@ -293,14 +403,13 @@ class _LinuxTray:
             self._bus = None
 
 
-# ====================================================================== 图标 (Windows / pystray)
+# ====================================================================== Windows: pystray 图标
 def _make_icon_image():
-    from PIL import Image, ImageDraw
+    """pystray.Icon 用的 RGBA 图；与 Linux 托盘共用同一张 assets/icon.png。"""
+    from PIL import Image
 
-    img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
-    d = ImageDraw.Draw(img)
-    d.ellipse((4, 4, 60, 60), fill=(0, 150, 136, 255))
-    d.ellipse((22, 22, 42, 42), fill=(255, 255, 255, 255))
+    img = Image.new("RGBA", (TRAY_IMAGE_SIZE, TRAY_IMAGE_SIZE))
+    img.putdata(_icon_rgba(TRAY_IMAGE_SIZE))
     return img
 
 
@@ -400,6 +509,9 @@ class Notifier:
             if self._fg_running:
                 return
             log("starting foreground service ...")
+            # Android 的 launcher / adaptive 图标由 flet build 从同一张
+            # assets/icon.png 生成；通知栏小图标是扩展的原生资源，
+            # 必须是纯白透明 drawable，Python 层指定不了，这里不改。
             await n.start_foreground_service(
                 notification_id=FG_ID,
                 title=APP_NAME,
@@ -504,7 +616,11 @@ class Notifier:
 
     def _notify_send(self, acc: str, text: str):
         if shutil.which("notify-send"):
-            subprocess.Popen(["notify-send", "-a", APP_NAME, acc, text])
+            cmd = ["notify-send", "-a", APP_NAME]
+            icon = _notify_icon()
+            if icon:
+                cmd += ["-i", icon]
+            subprocess.Popen(cmd + [acc, text])
 
     # ------------------------------------------------------------------ Windows 托盘
     def _setup_windows_tray(self):
@@ -526,6 +642,7 @@ class Notifier:
         self._enable_tray_mode()
 
     def _notify_windows(self, acc: str, text: str):
+        # pystray 的气泡通知直接用 pystray.Icon 的图，改完 _make_icon_image 自动跟着变
         try:
             if self._tray is not None and getattr(self._tray, "HAS_NOTIFICATION", False):
                 self._tray.notify(text, acc)

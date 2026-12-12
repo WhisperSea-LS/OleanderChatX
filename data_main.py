@@ -1,240 +1,293 @@
+"""OleanderChatX WebSocket transport and client-side identity/session state."""
 import asyncio
 import json
+import secrets
 
 import flet as ft
 import websockets
+import e2ee
 
 DEFAULT_SERVER = "wss://oleander-chat-x.lsocean.us.ci"
+FILE_CHUNK = 11000
+FILE_WINDOW = 8
+FILE_ACK_TIMEOUT = 3.0
+FILE_MAX_RETRY = 4
 
 
 class oleander_settings:
-    def __init__(self, dark: bool, notify: bool, server: str, account: str, password: str):
-        self.dark = dark
-        self.notify = notify
-        self.server = server
-        self.account = account
-        self.password = password
+    def __init__(self, dark=False, notify=True, server=DEFAULT_SERVER, account=""):
+        self.dark, self.notify, self.server, self.account = dark, notify, server, account
 
 
 class ChatError(Exception):
-    """服务器返回 {"t":"err"} 或连接断开时抛出"""
+    def __init__(self, msg="", code=None, extra=None):
+        super().__init__(msg)
+        self.code, self.extra = code, extra or {}   # 服务器给的机器可读错误码，例如 register_disabled
 
 
 class oleander_chat_data:
-    # __init__ 不能是 async（Python 不允许），所以拆成：同步 __init__ + 异步 load()
     def __init__(self, prefs: ft.SharedPreferences, PREFIX: str):
-        self.prefs = prefs
-        self.PREFIX = PREFIX
-        self._replies: asyncio.Queue = asyncio.Queue()
-        self.inbox: asyncio.Queue = asyncio.Queue()
-        self._task: asyncio.Task | None = None
+        self.prefs, self.PREFIX = prefs, PREFIX
+        self._replies, self.inbox = asyncio.Queue(), asyncio.Queue()
+        self.file_acks = {}
+        self.conn_epoch = 0
+        self._task = None
         self.ws = None
-        self.id: str = ""
-        self.acc: str = ""
-        self.friend: list[str] = []
-        self.profile: dict = {}
-        self.server_pk: str = ""  # 云端保存的我的 E2EE 公钥
-        self._uid_to_acc: dict[str, str] = {}
-        self._acc_to_uid: dict[str, str] = {}
+        self.id = self.acc = ""
+        self.friend = []
+        self.contacts_revision = 0          # optimistic concurrency for encrypted contact sync
+        self.profile = {}
+        self._peer_cards = {}
+        self.identity = None             # private keys exist only in process memory
+        self._uid_to_acc, self._acc_to_uid = {}, {}
         self.created = False
-        self.settings = oleander_settings(False, True, DEFAULT_SERVER, "", "")
+        self._pin = ""
+        self.session_token = ""
+        self.settings = oleander_settings()
 
     async def load(self):
-        """从 SharedPreferences 读取设置。用 `is None` 判断，避免 `False or True` 的坑。"""
-
-        async def get(key: str, default):
-            v = await self.prefs.get(self.PREFIX + key)
+        async def get(k, default):
+            v = await self.prefs.get(self.PREFIX + k)
             return default if v is None else v
+        self.settings = oleander_settings(bool(await get("dark", False)), bool(await get("notify", True)),
+                                          str(await get("server", DEFAULT_SERVER)), str(await get("account", "")))
+        # Purge legacy saved password immediately; the PIN must never be persisted.
+        try: await self.prefs.remove(self.PREFIX + "password")
+        except Exception: pass
 
-        await self.set_settings(
-            oleander_settings(
-                bool(await get("dark", False)),
-                bool(await get("notify", True)),
-                str(await get("server", DEFAULT_SERVER)),
-                str(await get("account", "")),
-                str(await get("password", "")),
-            )
-        )
-
-    async def set_settings(self, settings: oleander_settings):
+    async def set_settings(self, settings):
         self.settings = settings
-        await self.prefs.set(self.PREFIX + "dark", settings.dark)
-        await self.prefs.set(self.PREFIX + "notify", settings.notify)
-        await self.prefs.set(self.PREFIX + "server", settings.server)
-        await self.prefs.set(self.PREFIX + "account", settings.account)
-        await self.prefs.set(self.PREFIX + "password", settings.password)
+        for k in ("dark", "notify", "server", "account"):
+            await self.prefs.set(self.PREFIX + k, getattr(settings, k))
+        try: await self.prefs.remove(self.PREFIX + "password")
+        except Exception: pass
 
     @property
-    def get_settings(self) -> dict:
-        return {
-            "dark": self.settings.dark,
-            "notify": self.settings.notify,
-            "server": self.settings.server,
-            "account": self.settings.account,
-            "password": self.settings.password,
-        }
+    def get_settings(self):
+        return {"dark": self.settings.dark, "notify": self.settings.notify,
+                "server": self.settings.server, "account": self.settings.account}
 
-    def _apply_map(self, m: dict):
-        for k, v in m.items():
-            self._uid_to_acc[k] = v
-            self._acc_to_uid[v] = k
+    def _apply_map(self, m):
+        for uid, acc in m.items():
+            self._uid_to_acc[str(uid)] = str(acc)
+            self._acc_to_uid[str(acc)] = str(uid)
 
-    def uid2acc(self, uid: str) -> str:
-        return self._uid_to_acc.get(uid, uid)
+    def uid2acc(self, uid): return self._uid_to_acc.get(str(uid), str(uid))
+    def acc2uid(self, acc): return self._acc_to_uid.get(str(acc), str(acc))
 
-    def acc2uid(self, acc: str) -> str:
-        return self._acc_to_uid.get(acc, acc)
+    def add_contact(self, card):
+        acc, uid = str(card["account"]).lower(), str(card["uid"])
+        old = self.peer_cards.get(acc)
+        if old and str(old.get("uid")) != uid:
+            self._uid_to_acc.pop(str(old.get("uid")), None)  # 换了 UID：旧 UID 不再代表这位好友
+        self._apply_map({uid: acc})
+        self.peer_cards[acc] = card
+        if acc not in self.friend: self.friend.append(acc)
 
-    # ---------------- 连接 ----------------
+    @property
+    def peer_cards(self): return self._peer_cards
+
+    def get_contact(self, acc): return self.peer_cards.get(str(acc).lower())
+
     async def connect(self):
-        # 每次连接都换新队列，避免上一次连接残留的消息/断线标记
-        self._replies = asyncio.Queue()
-        self.inbox = asyncio.Queue()
-        self.ws = await websockets.connect(self.settings.server, open_timeout=10)
-        self._task = asyncio.create_task(
-            self._recv_loop(self.ws, self._replies, self.inbox)
-        )
+        self._replies, self.inbox, self.file_acks = asyncio.Queue(), asyncio.Queue(), {}
+        self.conn_epoch += 1
+        self.ws = await websockets.connect(self.settings.server, open_timeout=10, max_size=2**20)
+        self._task = asyncio.create_task(self._recv_loop(self.ws, self._replies, self.inbox, self.file_acks))
 
     async def close(self):
         if self._task:
-            self._task.cancel()
-            self._task = None
+            self._task.cancel(); self._task = None
         if self.ws:
-            try:
-                await self.ws.close()
-            except Exception:
-                pass
+            try: await self.ws.close()
+            except Exception: pass
             self.ws = None
 
-    async def _recv_loop(self, ws, replies: asyncio.Queue, inbox: asyncio.Queue):
+    async def _recv_loop(self, ws, replies, inbox, acks):
         try:
             async for raw in ws:
-                try:
-                    m = json.loads(raw)
-                except ValueError:
-                    continue
-                if m.get("t") == "msg":
-                    await inbox.put(m)
-                else:
-                    await replies.put(m)
-        except Exception:
-            pass
+                try: m = json.loads(raw)
+                except ValueError: continue
+                if m.get("t") == "file" and m.get("k") in ("ack", "nack"):
+                    # 只有自己正在发送的 fid 才有队列（发送方在 send_file 里建立）；
+                    # 其余 ack/nack 一律丢弃，避免被对端或服务器灌出无限多队列
+                    q = acks.get(str(m.get("id") or ""))
+                    if q is not None: await q.put(m)
+                elif m.get("t") in ("msg", "file", "friend_request", "friend_reply"): await inbox.put(m)
+                else: await replies.put(m)
+        except Exception: pass
         finally:
-            # 连接结束（断线/被关闭）：通知上层，并让正在等回复的请求立刻失败
-            inbox.put_nowait({"t": "closed"})
-            replies.put_nowait({"t": "err", "msg": "连接已断开"})
+            inbox.put_nowait({"t": "closed"}); replies.put_nowait({"t": "err", "msg": "连接已断开"})
+            for q in acks.values(): q.put_nowait({"t": "closed"})
 
-    async def _wait(self, types, timeout):
+    async def _wait(self, types, timeout=10, rid=None):
         async def loop():
-            while True:
-                m = await self._replies.get()
-                if m["t"] == "err":
-                    raise ChatError(m.get("msg"))
-                if m["t"] in types:
-                    return m
-
+            parked=[]
+            try:
+                while True:
+                    m=await self._replies.get()
+                    if m.get("t")=="err": raise ChatError(m.get("msg", "服务器错误"), m.get("code"), {"web": m.get("web")})
+                    if rid is not None and m.get("rid") != rid: parked.append(m); continue
+                    if m.get("t")=="ferr": raise ChatError(m.get("msg") or "文件传输失败")
+                    if m.get("t") in types: return m
+                    parked.append(m)
+            finally:
+                for x in parked: self._replies.put_nowait(x)
         return await asyncio.wait_for(loop(), timeout)
 
     async def _send(self, payload):
-        if self.ws is None:
-            raise ChatError("未连接服务器")
-        await self.ws.send(json.dumps(payload))
+        if self.ws is None: raise ChatError("未连接服务器")
+        await self.ws.send(json.dumps(payload, ensure_ascii=False))
 
-    # ---------------- 业务接口 ----------------
-    async def login(self, acc, pw):
+    @staticmethod
+    def web_url(server, path="/register"):
+        """由 WebSocket 地址推出同一服务器的网页地址：wss://host/x → https://host/register。"""
+        s = str(server or "").strip()
+        if s.startswith("wss://"): s = "https://" + s[6:]
+        elif s.startswith("ws://"): s = "http://" + s[5:]
+        elif not s.startswith(("https://", "http://")): s = "https://" + s
+        scheme, _, rest = s.partition("://")
+        return f"{scheme}://{rest.split('/', 1)[0]}{path}"
+
+    async def server_config(self):
+        """问服务器现在允许怎样注册。用一条临时连接，不登录。拿不到（旧服务器）时返回 None。"""
+        try:
+            await self.close()
+            await self.connect()
+            await self._send({"t": "config"})
+            r = await self._wait(("config",), 8)
+            return {"allow_client_register": bool(r.get("allow_client_register", True)),
+                    "allow_web_register": bool(r.get("allow_web_register", False))}
+        except Exception:
+            return None
+        finally:
+            await self.close()
+
+    async def _authenticate(self, acc):
+        """优先恢复安全存储的短期 session，过期时回退到挑战响应。"""
+        ok = None
+        if self.session_token:
+            try:
+                await self._send({"t": "session_resume", "session": self.session_token, "caps": ["ack"]})
+                ok = await self._wait(("ok",), 8)
+            except ChatError:
+                # 兼容旧 Worker 或已撤销的会话：安全回退到密钥挑战登录。
+                self.session_token = ""
+        if ok is None:
+            await self._send({"t":"auth_start", "acc":acc})
+            r = await self._wait(("challenge",), 8)
+            if self.identity is None:
+                self.identity = await asyncio.to_thread(e2ee.unlock_identity, self._pin, r["vault"], r["edpk"])
+            sig = e2ee.sign_challenge(self.identity["ed_sk"], r["nonce"], acc)
+            await self._send({"t":"auth_finish", "signature":sig, "caps":["ack"]})
+            ok = await self._wait(("ok",), 8)
+        self.session_token = ok.get("session", self.session_token)
+        if self.identity is None and ok.get("vault") and ok.get("edpk"):
+            self.identity = await asyncio.to_thread(e2ee.unlock_identity, self._pin, ok["vault"], ok["edpk"])
+        self.id = ok["id"]
+        self.profile = {"nickname":ok.get("nick") or acc, "uid":self.id, "acc":acc, "bio":ok.get("bio", "")}
+        self._apply_map({self.id:acc})
+
+    async def login(self, acc, pin):
+        """只登录已有账号。账号不存在就报错，绝不自动注册——注册是单独的操作。"""
         acc = str(acc).strip().lower()
-        await self._send({"t": "login", "acc": acc, "pw": pw})
-        r = await self._wait(("ok",), 10)
-        self.created = bool(r.get("created"))  # 账号不存在时服务器会自动注册
-        self.server_pk = r.get("pk") or ""
-        self.id = r["id"]
-        self.acc = acc
-        self.friend = r.get("list", [])
-        self.profile = {
-            "nickname": r.get("nick") or acc,
-            "uid": self.id,
-            "acc": acc,
-            "bio": r.get("bio", ""),
-        }
-        self._uid_to_acc[self.id] = acc
-        self._acc_to_uid[acc] = self.id
-        if self.friend:
-            await self.who(accs=self.friend)
+        if not acc: raise ChatError("账号不能为空")
+        if not isinstance(pin, str) or not pin:
+            raise ChatError("口令不能为空")
+        self.acc, self.created, self._pin = acc, False, pin
+        try: await self._authenticate(acc)
+        finally: self._pin = ""
 
-    async def who(self, ids=(), accs=()) -> dict:
-        ids = [str(i) for i in ids]
-        accs = [str(a).strip().lower() for a in accs]
-        payload = {"t": "who"}
-        if ids:
-            payload["ids"] = list(ids)
-        if accs:
-            payload["accs"] = list(accs)
-        await self._send(payload)
-        r = await self._wait(("who",), 10)
-        m = r.get("map", {})
-        for k, v in m.items():
-            if k in ids:  # 按 id 查：{uid: acc}
-                self._apply_map({k: v})
-            else:  # 按账号查：{acc: uid}
-                self._apply_map({v: k})
-        return m
-
-    async def get_profile(self, acc) -> dict:
-        """查任意账号的资料；账号不存在会抛 ChatError"""
-        await self._send({"t": "prof", "acc": str(acc).strip().lower()})
-        r = await self._wait(("prof",), 10)
-        return {
-            "acc": r["acc"],
-            "id": r["id"],
-            "nick": r.get("nick") or r["acc"],
-            "bio": r.get("bio", ""),
-            "pk": r.get("pk") or "",
-        }
+    async def register(self, acc, pin):
+        """注册新账号并登录。密钥在本机生成，PIN 加密私钥后才把密文保险库发给服务器。"""
+        acc = str(acc).strip().lower()
+        if not acc: raise ChatError("账号不能为空")
+        if not isinstance(pin, str) or not pin: raise ChatError("口令不能为空")
+        self.acc, self.identity = acc, None
+        ident = await asyncio.to_thread(e2ee.create_identity, pin)
+        vault = {k: ident[k] for k in ("version", "salt", "nonce", "ciphertext", "kdf")}
+        await self._send({"t":"register", "acc":acc, "edpk":ident["_keys"]["ed_pk"], "vault":vault})
+        await self._wait(("registered",), 10)
+        self.identity = dict(ident["_keys"])
+        self.created, self._pin = True, ""
+        await self._authenticate(acc)
 
     async def set_profile(self, nick=None, bio=None):
-        payload = {"t": "prof"}
-        if nick is not None:
-            payload["nick"] = nick
-        if bio is not None:
-            payload["bio"] = bio
-        await self._send(payload)
-        r = await self._wait(("prof",), 10)
-        self.profile["nickname"] = r.get("nick") or self.acc
-        self.profile["bio"] = r.get("bio", "")
+        p={"t":"prof"}
+        if nick is not None:p["nick"]=nick
+        if bio is not None:p["bio"]=bio
+        await self._send(p); r=await self._wait(("prof",),10)
+        self.profile.update({"nickname":r.get("nick") or self.acc,"bio":r.get("bio","")})
 
-    async def set_key(self, pk: str, replace: bool = False):
-        """把我的 E2EE 公钥存到云端；云端已有不同公钥时必须 replace=True。"""
-        payload = {"t": "key", "pk": pk}
-        if replace:
-            payload["replace"] = True
-        await self._send(payload)
-        await self._wait(("key",), 10)
-        self.server_pk = pk
+    async def sync_contacts(self, encrypted_data=None):
+        if encrypted_data is None:
+            await self._send({"t": "contacts_get"})
+            r = await self._wait(("contacts",), 10)
+            self.contacts_revision = int(r.get("revision", 0))
+            return r.get("data", "")
+        await self._send({"t": "contacts_put", "data": encrypted_data, "revision": self.contacts_revision})
+        r = await self._wait(("contacts",), 10)
+        self.contacts_revision = int(r.get("revision", self.contacts_revision + 1))
+        if r.get("data") != encrypted_data:
+            raise ChatError("好友列表在另一台设备上更新了，请重新登录以合并最新数据")
+        return r.get("data", encrypted_data)
 
-    async def change_password(self, new_pw):
-        await self._send({"t": "pw", "pw": new_pw})
-        await self._wait(("pw",), 10)
+    async def friend_request(self, to_uid, card, data):
+        await self._send({"t": "friend_request", "to": str(to_uid), "card": card, "data": data})
+        return await self._wait(("friend_requested",), 10)
 
-    async def update_friend(self, add=(), remove=()):
-        add = [str(a).strip().lower() for a in add]
-        remove = [str(a).strip().lower() for a in remove]
-        await self._send({"t": "list", "add": add, "del": remove})
-        r = await self._wait(("list",), 10)
-        self.friend = r["list"]
-        if add:
-            await self.who(accs=add)
+    async def friend_reply(self, request_id, accept, card=None, data=None):
+        await self._send({"t": "friend_reply", "request_id": str(request_id), "accept": bool(accept),
+                          "card": card, "data": data})
+        return await self._wait(("friend_replied",), 10)
+
+    async def friend_ack(self, request_id):
+        await self._send({"t": "friend_ack", "request_id": str(request_id)})
+
+    async def update_vault(self, vault, signature):
+        await self._send({"t": "vault_update", "vault": vault, "signature": signature})
+        return await self._wait(("vault_updated",), 10)
+
+    async def delete_account(self):
+        await self._send({"t": "account_delete"})
+        return await self._wait(("deleted",), 10)
+
+    async def revoke_session(self):
+        if not self.session_token or self.ws is None:
+            return
+        try:
+            await self._send({"t": "session_revoke"})
+            await self._wait(("session_revoked",), 3)
+        finally:
+            self.session_token = ""
+
+    async def send_ack(self, ids):
+        """告诉服务器这些消息已经处理（存进本地库），可以从离线队列删除。失败只是下次重连会重发，不影响本次。"""
+        ids = [str(i) for i in ids if i]
+        if ids:
+            try: await self._send({"t":"ack","ids":ids[:200]})
+            except Exception: pass
 
     async def send_msg(self, to_id, data):
-        """返回 "delivered" 或 "queued"（服务器暂存）"""
-        await self._send({"t": "msg", "to": to_id, "data": data})
-        try:
-            r = await self._wait(("delivered", "queued"), 5)
-            return r["t"]
-        except asyncio.TimeoutError:  # 兼容没有回执的旧服务器
-            return "delivered"
+        await self._send({"t":"msg","to":str(to_id),"data":data})
+        try:return (await self._wait(("delivered","queued"),5))["t"]
+        except asyncio.TimeoutError:return "delivered"
 
-    async def recv(self, timeout=5):
-        try:
-            return await asyncio.wait_for(self.inbox.get(), timeout)
-        except asyncio.TimeoutError:
-            return None
+    async def file_hello(self,to_id,file_id,name,size,n,digest,kind="file"):
+        rid=secrets.token_hex(8); await self._send({"t":"file","to":str(to_id),"id":file_id,"k":"hello","name":name,"size":int(size),"n":int(n),"digest":digest,"kind":kind,"rid":rid}); await self._wait(("fok",),10,rid)
+    async def send_file_chunk(self,to_id,file_id,seq,data,block_sum):
+        await self._send({"t":"file","to":str(to_id),"id":file_id,"k":"chunk","seq":int(seq),"data":data,"sum":block_sum})
+    async def send_file_end(self,to_id,file_id,n):
+        rid=secrets.token_hex(8); await self._send({"t":"file","to":str(to_id),"id":file_id,"k":"end","seq":int(n),"rid":rid}); await self._wait(("fok",),10,rid)
+    async def send_file_cancel(self,to_id,file_id): await self._send({"t":"file","to":str(to_id),"id":file_id,"k":"cancel","seq":-1})
+    async def send_file_ack(self,to_id,file_id,seq,ok,why=""):
+        await self._send({"t":"file","to":str(to_id),"id":file_id,"k":"ack" if ok else "nack","seq":int(seq),"why":why})
+    async def recv_file_ack(self,file_id,timeout):
+        q=self.file_acks.get(file_id)
+        if q is None:return None
+        try:return await asyncio.wait_for(q.get(),timeout)
+        except asyncio.TimeoutError:return None
+    def drop_file_acks(self,file_id):self.file_acks.pop(file_id,None)
+    async def recv(self,timeout=5):
+        try:return await asyncio.wait_for(self.inbox.get(),timeout)
+        except asyncio.TimeoutError:return None

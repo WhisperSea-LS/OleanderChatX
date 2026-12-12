@@ -7,10 +7,33 @@ dependencies = [
   "flet>=0.82.0",
   "websockets",
   "cryptography",
+  "argon2-cffi>=23.1.0",
+  "qrcode[pil]>=7.4.2",
+  "flet-video>=0.1.0",
+  "flet-audio==1.1.2",
+  "flet-audio-recorder==1.1.2",
+  "flet-secure-storage==1.1.2",
   "flet-android-notifications",
+  "flet-camera",                 # 扫码加好友：摄像头预览与拍照
+  "opencv-python-headless",       # 扫码加好友：二维码解码（Flet 的移动端包源里有预编译版）
   "pystray; sys_platform == 'win32'",
-  "pillow; sys_platform == 'win32'",
+  "pillow",
 ]
+
+# ------------------------------------------------------------------
+# 应用图标：Flet 按 assets 里的「文件名约定」读取，没有 icon = "路径" 这个键。
+# 源文件：src/assets/icon.png  (1024x1024, 满幅方形, 无圆角, 无 Alpha 通道)
+# flet build 会自动生成 iOS / Android / macOS / Windows / Linux / Web 的全部尺寸。
+# ------------------------------------------------------------------
+[tool.flet]
+# 透明源图压平到不透明平台时使用的底色：iOS、macOS 磁贴、
+# Android 自适应图标背景、Web maskable 与 apple-touch-icon。
+# 当前 icon.png 本身不透明，此色被自身背景盖住；换成透明源图时即生效。
+icon_background = "#FEDCE3"
+
+[tool.flet.android]
+# Android 自适应图标背景层；显式设置时优先于上面的 icon_background
+adaptive_icon_background = "#FEDCE3"
 
 [tool.flet.android.permission]
 "android.permission.INTERNET" = true
@@ -18,3 +41,8 @@ dependencies = [
 "android.permission.FOREGROUND_SERVICE" = true
 "android.permission.FOREGROUND_SERVICE_SPECIAL_USE" = true
 "android.permission.WAKE_LOCK" = true
+"android.permission.CAMERA" = true
+"android.permission.RECORD_AUDIO" = true
+
+[tool.flet.ios.info]
+NSCameraUsageDescription = "用于扫描好友的名片二维码"
