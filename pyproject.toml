@@ -10,15 +10,18 @@ dependencies = [
   "argon2-cffi>=23.1.0",
   "qrcode[pil]>=7.4.2",
   "flet-video>=0.1.0",
-  "flet-audio==1.1.2",
-  "flet-audio-recorder==1.1.2",
-  "flet-secure-storage==1.1.2",
+  "flet-audio>=1.1.2",
+  "flet-audio-recorder>=1.1.2",
+  "flet-secure-storage>=1.1.2",
   "flet-android-notifications",
   "flet-camera",                 # 扫码加好友：摄像头预览与拍照
-  "opencv-python-headless",       # 扫码加好友：二维码解码（Flet 的移动端包源里有预编译版）
+  "opencv-python-headless; platform_system != 'Emscripten'",  # 扫码加好友：二维码解码（Web/Pyodide 无轮子，按平台排除）
   "pystray; sys_platform == 'win32'",
   "pillow",
 ]
+
+[tool.setuptools]
+py-modules = ["main", "e2ee", "qrscan", "notify_ext", "data_main"]
 
 # ------------------------------------------------------------------
 # 应用图标：Flet 按 assets 里的「文件名约定」读取，没有 icon = "路径" 这个键。

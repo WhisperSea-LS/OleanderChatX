@@ -11,10 +11,22 @@ import time
 import asyncio
 import io
 import qrcode
-import flet_video as ftv
-import flet_audio as fta
-import flet_audio_recorder as far
-import flet_secure_storage as fss
+try:
+    import flet_video as ftv
+except Exception:
+    ftv = None
+try:
+    import flet_audio as fta
+except Exception:
+    fta = None
+try:
+    import flet_audio_recorder as far
+except Exception:
+    far = None
+try:
+    import flet_secure_storage as fss
+except Exception:
+    fss = None
 from dataclasses import dataclass
 from pathlib import Path
 import data_main as dm
@@ -1660,7 +1672,7 @@ async def main(page: ft.Page):
                                 content=ft.Image(src=p, expand=True, **contain_fit())),
                             actions=[ft.TextButton("关闭", on_click=close_dialog)]))
                         return
-                    if media_kind == "audio":
+                    if media_kind == "audio" and fta is not None:
                         player = fta.Audio(src=str(Path(p).resolve()), autoplay=False)
                         # Audio 是 Flet Service；构造时会自动注册，不应放进 overlay 控件树。
                         await player.play()
@@ -1673,7 +1685,7 @@ async def main(page: ft.Page):
                                             ft.IconButton(ft.Icons.STOP, on_click=stop_audio)]),
                             actions=[ft.TextButton("关闭", on_click=stop_audio)]))
                         return
-                    if media_kind == "video":
+                    if media_kind == "video" and ftv is not None:
                         player = ftv.Video(expand=True, autoplay=True,
                             playlist=[ftv.VideoMedia(str(Path(p).resolve()))])
                         open_dialog(ft.AlertDialog(modal=True, title=ft.Text(media_name),
@@ -2660,8 +2672,8 @@ async def main(page: ft.Page):
     page.add(ft.SafeArea(expand=True, content=root))
     refresh()  # 一打开先显示登录页，登录成功后才会进入主界面
     # Services must be registered only after the first page frame exists.
-    secure_storage = fss.SecureStorage()
-    recorder = far.AudioRecorder()
+    secure_storage = fss.SecureStorage() if fss is not None else None
+    recorder = far.AudioRecorder() if far is not None else None
     try:
         saved = json.loads(await secure_storage.get("saved_login") or "null")
         if saved and saved.get("account") and saved.get("pin"):

@@ -1,5 +1,6 @@
 # 虚拟环境
 .venv/
+.uv-cache/
 venv/
 env/
 __pycache__/

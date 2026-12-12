@@ -2,10 +2,102 @@
 import asyncio
 import json
 import secrets
+import sys
 
 import flet as ft
-import websockets
+if sys.platform != "emscripten":
+    import websockets
 import e2ee
+
+_WS_CLOSED = object()
+
+
+class _BrowserWebSocket:
+    """Pyodide/Emscripten 浏览器原生 WebSocket 适配器（绕过不支持 TLS 的 create_connection）。"""
+    def __init__(self, js_ws, queue, proxies):
+        self._ws = js_ws
+        self._queue = queue
+        self._proxies = proxies
+        self._closed = False
+
+    @classmethod
+    async def connect(cls, url: str, open_timeout: float = 10.0):
+        import js
+        from pyodide.ffi import create_proxy
+
+        loop = asyncio.get_running_loop()
+        opened = loop.create_future()
+        queue: asyncio.Queue = asyncio.Queue()
+        js_ws = js.WebSocket.new(url)
+
+        def on_open(_evt):
+            if not opened.done():
+                opened.set_result(None)
+
+        def on_message(evt):
+            data = evt.data
+            if isinstance(data, str):
+                queue.put_nowait(data)
+
+        def on_error(_evt):
+            if not opened.done():
+                opened.set_exception(ConnectionError("WebSocket 连接失败"))
+            queue.put_nowait(_WS_CLOSED)
+
+        def on_close(evt):
+            if not opened.done():
+                code = getattr(evt, "code", "")
+                opened.set_exception(ConnectionError(f"WebSocket 连接已关闭 ({code})"))
+            queue.put_nowait(_WS_CLOSED)
+
+        p_open = create_proxy(on_open)
+        p_msg = create_proxy(on_message)
+        p_err = create_proxy(on_error)
+        p_close = create_proxy(on_close)
+        js_ws.onopen = p_open
+        js_ws.onmessage = p_msg
+        js_ws.onerror = p_err
+        js_ws.onclose = p_close
+        adapter = cls(js_ws, queue, [p_open, p_msg, p_err, p_close])
+        try:
+            await asyncio.wait_for(opened, timeout=open_timeout)
+        except Exception:
+            await adapter.close()
+            raise
+        return adapter
+
+    async def send(self, data: str):
+        if self._closed or self._ws.readyState != 1:
+            raise ConnectionError("WebSocket 未连接")
+        self._ws.send(data)
+
+    async def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self._ws.onopen = None
+            self._ws.onmessage = None
+            self._ws.onerror = None
+            self._ws.onclose = None
+            if self._ws.readyState in (0, 1):
+                self._ws.close()
+        except Exception:
+            pass
+        self._queue.put_nowait(_WS_CLOSED)
+        for p in self._proxies:
+            try:
+                p.destroy()
+            except Exception:
+                pass
+        self._proxies.clear()
+
+    async def __aiter__(self):
+        while True:
+            item = await self._queue.get()
+            if item is _WS_CLOSED:
+                break
+            yield item
 
 DEFAULT_SERVER = "wss://oleander-chat-x.lsocean.us.ci"
 FILE_CHUNK = 11000
@@ -92,7 +184,10 @@ class oleander_chat_data:
     async def connect(self):
         self._replies, self.inbox, self.file_acks = asyncio.Queue(), asyncio.Queue(), {}
         self.conn_epoch += 1
-        self.ws = await websockets.connect(self.settings.server, open_timeout=10, max_size=2**20)
+        if sys.platform == "emscripten":
+            self.ws = await _BrowserWebSocket.connect(self.settings.server, open_timeout=10)
+        else:
+            self.ws = await websockets.connect(self.settings.server, open_timeout=10, max_size=2**20)
         self._task = asyncio.create_task(self._recv_loop(self.ws, self._replies, self.inbox, self.file_acks))
 
     async def close(self):

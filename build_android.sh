@@ -34,9 +34,18 @@ LOG="$(mktemp)"
 echo "==> [0/3] 给 Gradle 打国内镜像补丁"
 python3 "$PROJECT_DIR/extras/patch_gradle_mirrors.py"
 
-echo "==> [1/3] flet build apk (打包 Python 应用并生成 Flutter 工程)"
+# flet build apk 的 --arch 接受 arm64-v8a / armeabi-v7a / x86_64（空格分隔）
+if [[ -z "${FLET_ARCH:-}" ]]; then
+  FLET_ARCH="${ARCH//android-arm64/arm64-v8a}"
+  FLET_ARCH="${FLET_ARCH//android-arm/armeabi-v7a}"
+  FLET_ARCH="${FLET_ARCH//android-x64/x86_64}"
+  FLET_ARCH="${FLET_ARCH//,/ }"
+fi
+
+echo "==> [1/3] flet build apk --arch $FLET_ARCH (打包 Python 应用并生成 Flutter 工程)"
 # 第一次必然因为缺 desugaring 失败，这是预期的；别的错误则直接停下
-if ! flet build apk -v 2>&1 | tee "$LOG"; then
+# shellcheck disable=SC2086
+if ! flet build apk --arch $FLET_ARCH -v 2>&1 | tee "$LOG"; then
   if grep -qi "desugaring" "$LOG"; then
     echo "==> 检测到 desugaring 报错，属预期，继续打补丁"
   else
