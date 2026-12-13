@@ -30,6 +30,7 @@ except Exception:
 from dataclasses import dataclass
 from pathlib import Path
 import data_main as dm
+import i18n
 import e2ee
 import qrscan
 import flet as ft
@@ -436,6 +437,8 @@ async def main(page: ft.Page):
     recorder = None
     oleander_data = dm.oleander_chat_data(prefs, PREFIX)
     await oleander_data.load()
+    oleander_data.settings.lang = i18n.normalize_language(oleander_data.settings.lang)
+    tr = lambda key: i18n.translate(key, oleander_data.settings.lang)
     page.theme_mode = (
         ft.ThemeMode.DARK if oleander_data.settings.dark else ft.ThemeMode.LIGHT
     )
@@ -503,7 +506,7 @@ async def main(page: ft.Page):
         what = "注册" if register else "登录"
         if not (s["server"] and s["account"] and (login_pin.get("value") or oleander_data.identity)):
             if not silent:
-                toast("请填写服务器、账号和口令")
+                toast(tr("login_fields_required"))
             return False
         try:
             await oleander_data.close()
@@ -1114,7 +1117,7 @@ async def main(page: ft.Page):
                 toast("口令不能为空")
                 return
             if password != (p2.value or ""):
-                toast("两次输入的口令不一致")
+                toast(tr("passphrase_mismatch"))
                 return
             close_dialog()
             try:
@@ -2213,7 +2216,7 @@ async def main(page: ft.Page):
                                 controls=[
                                     ft.IconButton(
                                         icon=ft.Icons.DELETE_OUTLINE,
-                                        tooltip="清空聊天记录",
+                                        tooltip=tr("clear_chat"),
                                         on_click=lambda e, a=friend: confirm_clear_chat(a),
                                     ),
                                     ft.IconButton(
@@ -2256,7 +2259,7 @@ async def main(page: ft.Page):
                                 "编辑资料", icon=ft.Icons.EDIT, on_click=edit_profile_dialog
                             ),
                             ft.FilledTonalButton(
-                                "设置", icon=ft.Icons.SETTINGS, on_click=open_settings
+                                tr("settings"), icon=ft.Icons.SETTINGS, on_click=open_settings
                             ),
                         ],
                     ),
@@ -2268,22 +2271,22 @@ async def main(page: ft.Page):
         gs = oleander_data.get_settings
         w = min(360, (page.width or 400) - 48)
         reg_mode = ui.get("auth_mode") == "register"
-        server = ft.TextField(label="服务器地址", value=gs["server"])
-        acc = ft.TextField(label="账号", value=gs["account"])
+        server = ft.TextField(label=tr("server_address"), value=gs["server"])
+        acc = ft.TextField(label=tr("account"), value=gs["account"])
         pw = ft.TextField(
-            label="口令", password=True, can_reveal_password=True
+            label=tr("passphrase"), password=True, can_reveal_password=True
         )
-        remember_pin = ft.Checkbox(label="在本机安全保存口令并自动登录", value=False, visible=not reg_mode)
+        remember_pin = ft.Checkbox(label=tr("remember_login"), value=False, visible=not reg_mode)
         pw2 = ft.TextField(
-            label="再输入一次口令", password=True, can_reveal_password=True, visible=reg_mode
+            label=tr("repeat_passphrase"), password=True, can_reveal_password=True, visible=reg_mode
         )
         warn = ft.Text(
-            "口令只用来在本机加密你的私钥，服务器不保存也无法重置，忘记后账号无法找回。",
+            tr("passphrase_help"),
             size=12, visible=reg_mode, color=ft.Colors.ON_SURFACE_VARIANT,
         )
         ring = ft.ProgressRing(visible=False, width=20, height=20, stroke_width=2)
-        btn = ft.FilledButton("注册" if reg_mode else "登录")
-        switch = ft.TextButton("已有账号？去登录" if reg_mode else "没有账号？注册")
+        btn = ft.FilledButton(tr("register") if reg_mode else tr("login"))
+        switch = ft.TextButton(tr("have_account_login") if reg_mode else tr("no_account_register"))
 
         async def save_fields():
             st = oleander_data.settings
@@ -2298,7 +2301,7 @@ async def main(page: ft.Page):
 
         async def go(e):
             if reg_mode and (pw.value or "") != (pw2.value or ""):
-                toast("两次输入的口令不一致")
+                toast(tr("passphrase_mismatch"))
                 return
             await save_fields()
             login_pin["value"] = pw.value or ""
@@ -2355,7 +2358,14 @@ async def main(page: ft.Page):
                 scroll=ft.ScrollMode.AUTO,
                 controls=[
                     ft.Text("OleanderChatX", size=28, weight=ft.FontWeight.W_700),
-                    ft.Text("注册新账号" if reg_mode else "登录", size=16, weight=ft.FontWeight.W_600),
+                    ft.Dropdown(
+                        value=i18n.normalize_language(gs.get("lang")),
+                        options=[ft.dropdown.Option(code, tr(label)) for code, label in (
+                            ("zh-CN", "language_zh_cn"), ("zh-TW", "language_zh_tw"), ("en", "language_en")
+                        )],
+                        on_change=lambda e: page.run_task(change_language, e.control.value),
+                    ),
+                    ft.Text(tr("register") if reg_mode else tr("login"), size=16, weight=ft.FontWeight.W_600),
                     server,
                     acc,
                     pw,
@@ -2366,6 +2376,12 @@ async def main(page: ft.Page):
                 ],
             ),
         )
+
+    async def change_language(language: str):
+        st = oleander_data.settings
+        st.lang = i18n.normalize_language(language)
+        await oleander_data.set_settings(st)
+        refresh()
 
     def settings_view(wide: bool) -> ft.Control:
         def apply(key: str, value):
@@ -2397,55 +2413,68 @@ async def main(page: ft.Page):
             controls += [
                 ft.Container(
                     padding=pad(16, 12),
-                    content=ft.Text("设置", size=18, weight=ft.FontWeight.W_600),
+                    content=ft.Text(tr("settings"), size=18, weight=ft.FontWeight.W_600),
                 ),
                 ft.Divider(height=1),
             ]
 
         gs = oleander_data.get_settings
         controls += [
-            section("外观"),
-            switch_tile("深色模式", "dark"),
-            section("通知"),
-            switch_tile("消息通知", "notify", "收到新消息时提醒"),
-            section("连接"),
+            section(tr("language")),
+            ft.Container(
+                padding=pad(16, 4),
+                content=ft.Dropdown(
+                    value=i18n.normalize_language(gs.get("lang")),
+                    options=[
+                        ft.dropdown.Option("zh-CN", tr("language_zh_cn")),
+                        ft.dropdown.Option("zh-TW", tr("language_zh_tw")),
+                        ft.dropdown.Option("en", tr("language_en")),
+                    ],
+                    on_change=lambda e: page.run_task(change_language, e.control.value),
+                ),
+            ),
+            section(tr("appearance")),
+            switch_tile(tr("dark_mode"), "dark"),
+            section(tr("notifications")),
+            switch_tile(tr("message_notifications"), "notify", tr("notify_subtitle")),
+            section(tr("connection")),
             ft.Container(
                 padding=pad(16, 4),
                 content=ft.TextField(
-                    label="服务器地址",
+                    label=tr("server_address"),
                     value=gs["server"],
                     on_change=lambda e: apply("server", e.control.value),
                 ),
             ),
-            ft.ListTile(title=ft.Text("身份认证"), subtitle=ft.Text("使用口令解锁服务器保存的加密私钥保险库；口令不会上传或保存在本机设置中。")),
-            ft.ListTile(title=ft.Text("修改加密口令"), trailing=ft.Icon(ft.Icons.CHEVRON_RIGHT), on_click=change_password_dialog),
-            ft.ListTile(title=ft.Text("网页账号管理"), subtitle=ft.Text("修改简介或在网页端管理账号"), trailing=ft.Icon(ft.Icons.OPEN_IN_BROWSER), on_click=open_web_account),
-            section("安全"),
-            ft.ListTile(title=ft.Text("注销账号"), subtitle=ft.Text("永久删除账号及服务器上的关联数据"), trailing=ft.Icon(ft.Icons.DELETE_OUTLINE), on_click=confirm_delete_account),
+            ft.ListTile(title=ft.Text(tr("authentication")), subtitle=ft.Text(tr("authentication_subtitle"))),
+            ft.ListTile(title=ft.Text(tr("change_password")),  trailing=ft.Icon(ft.Icons.CHEVRON_RIGHT), on_click=change_password_dialog),
+            ft.ListTile(title=ft.Text(tr("web_account")), subtitle=ft.Text(tr("web_account_subtitle")), trailing=ft.Icon(ft.Icons.OPEN_IN_BROWSER), on_click=open_web_account),
+            section(tr("security")),
+            ft.ListTile(title=ft.Text(tr("delete_account")), subtitle=ft.Text(tr("delete_account_subtitle")), trailing=ft.Icon(ft.Icons.DELETE_OUTLINE), on_click=confirm_delete_account),
             ft.ListTile(
-                title=ft.Text("我的公钥指纹"),
+                title=ft.Text(tr("fingerprint")),
                 subtitle=ft.Text(
-                    e2ee.fingerprint(keys["pk"]) if keys["pk"] else "未就绪", selectable=True
+                    e2ee.fingerprint(keys["pk"]) if keys["pk"] else tr("not_ready"), selectable=True
                 ),
             ),
             ft.ListTile(
-                title=ft.Text("导出密钥"),
-                subtitle=ft.Text("分享 UID 与公开密钥，让对方通过名片添加你"),
+                title=ft.Text(tr("export_key")),
+                subtitle=ft.Text(tr("export_key_subtitle")),
                 trailing=ft.Icon(ft.Icons.CHEVRON_RIGHT),
                 on_click=export_key_dialog,
             ),
-            section("存储"),
+            section(tr("storage")),
             ft.ListTile(
-                title=ft.Text("清除缓存"),
+                title=ft.Text(tr("clear_cache")),
                 trailing=ft.Icon(ft.Icons.CHEVRON_RIGHT),
                 on_click=clear_cache,
             ),
-            section("关于"),
-            ft.ListTile(title=ft.Text("版本"), trailing=ft.Text("0.1.0")),
+            section(tr("about")),
+            ft.ListTile(title=ft.Text(tr("version")), trailing=ft.Text("0.1.0")),
             ft.Container(
                 padding=pad(16, 16),
                 content=ft.OutlinedButton(
-                    "退出登录", icon=ft.Icons.LOGOUT, on_click=logout
+                    tr("logout"), icon=ft.Icons.LOGOUT, on_click=logout
                 ),
             ),
         ]
@@ -2460,12 +2489,12 @@ async def main(page: ft.Page):
                 ft.NavigationRailDestination(
                     icon=ft.Icons.CHAT_BUBBLE_OUTLINE,
                     selected_icon=ft.Icons.CHAT_BUBBLE,
-                    label="聊天",
+                    label=tr("chat"),
                 ),
                 ft.NavigationRailDestination(
                     icon=ft.Icons.PERSON_OUTLINE,
                     selected_icon=ft.Icons.PERSON,
-                    label="我的",
+                    label=tr("me"),
                 ),
             ],
             on_change=lambda e: set_tab(int(e.control.selected_index)),
@@ -2473,10 +2502,10 @@ async def main(page: ft.Page):
 
         if state.tab == 0:
             left = friend_list(True)
-            right = chat_view(True) if state.friend else placeholder("选择一个好友开始聊天")
+            right = chat_view(True) if state.friend else placeholder(tr("choose_friend"))
         else:
             left = profile_view(True)
-            right = settings_view(True) if state.show_settings else placeholder("设置")
+            right = settings_view(True) if state.show_settings else placeholder(tr("settings"))
 
         ui["left"] = ft.Container(width=320, content=left)
         return ft.Row(
@@ -2508,12 +2537,12 @@ async def main(page: ft.Page):
                     ft.NavigationBarDestination(
                         icon=ft.Icons.CHAT_BUBBLE_OUTLINE,
                         selected_icon=ft.Icons.CHAT_BUBBLE,
-                        label="聊天",
+                        label=tr("chat"),
                     ),
                     ft.NavigationBarDestination(
                         icon=ft.Icons.PERSON_OUTLINE,
                         selected_icon=ft.Icons.PERSON,
-                        label="我的",
+                        label=tr("me"),
                     ),
                 ],
                 on_change=lambda e: set_tab(int(e.control.selected_index)),
@@ -2525,7 +2554,7 @@ async def main(page: ft.Page):
                 page.appbar.actions = [
                     ft.IconButton(
                         icon=ft.Icons.DELETE_OUTLINE,
-                        tooltip="清空聊天记录",
+                        tooltip=tr("clear_chat"),
                         on_click=lambda e, a=state.friend: confirm_clear_chat(a),
                     ),
                     ft.IconButton(
@@ -2534,7 +2563,7 @@ async def main(page: ft.Page):
                     )
                 ]
                 return chat_view(False)
-            page.appbar = bar("聊天")
+            page.appbar = bar(tr("chat"))
             page.appbar.actions = [
                 ft.IconButton(icon=ft.Icons.PERSON_ADD, on_click=add_friend_dialog)
             ]
@@ -2542,9 +2571,9 @@ async def main(page: ft.Page):
             return friend_list(False)
 
         if state.show_settings:
-            page.appbar = bar("设置", close_settings)
+            page.appbar = bar(tr("settings"), close_settings)
             return settings_view(False)
-        page.appbar = bar("我的")
+        page.appbar = bar(tr("me"))
         page.navigation_bar = nav()
         return profile_view(False)
 

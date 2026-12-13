@@ -107,8 +107,9 @@ FILE_MAX_RETRY = 4
 
 
 class oleander_settings:
-    def __init__(self, dark=False, notify=True, server=DEFAULT_SERVER, account=""):
+    def __init__(self, dark=False, notify=True, server=DEFAULT_SERVER, account="", lang="zh-CN"):
         self.dark, self.notify, self.server, self.account = dark, notify, server, account
+        self.lang = lang
 
 
 class ChatError(Exception):
@@ -142,14 +143,15 @@ class oleander_chat_data:
             v = await self.prefs.get(self.PREFIX + k)
             return default if v is None else v
         self.settings = oleander_settings(bool(await get("dark", False)), bool(await get("notify", True)),
-                                          str(await get("server", DEFAULT_SERVER)), str(await get("account", "")))
+                                          str(await get("server", DEFAULT_SERVER)), str(await get("account", "")),
+                                          str(await get("lang", "zh-CN")))
         # Purge legacy saved password immediately; the PIN must never be persisted.
         try: await self.prefs.remove(self.PREFIX + "password")
         except Exception: pass
 
     async def set_settings(self, settings):
         self.settings = settings
-        for k in ("dark", "notify", "server", "account"):
+        for k in ("dark", "notify", "server", "account", "lang"):
             await self.prefs.set(self.PREFIX + k, getattr(settings, k))
         try: await self.prefs.remove(self.PREFIX + "password")
         except Exception: pass
@@ -157,7 +159,8 @@ class oleander_chat_data:
     @property
     def get_settings(self):
         return {"dark": self.settings.dark, "notify": self.settings.notify,
-                "server": self.settings.server, "account": self.settings.account}
+                "server": self.settings.server, "account": self.settings.account,
+                "lang": self.settings.lang}
 
     def _apply_map(self, m):
         for uid, acc in m.items():

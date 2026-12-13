@@ -21,7 +21,7 @@ dependencies = [
 ]
 
 [tool.setuptools]
-py-modules = ["main", "e2ee", "qrscan", "notify_ext", "data_main"]
+py-modules = ["main", "e2ee", "qrscan", "notify_ext", "data_main", "i18n"]
 
 # ------------------------------------------------------------------
 # 应用图标：Flet 按 assets 里的「文件名约定」读取，没有 icon = "路径" 这个键。
