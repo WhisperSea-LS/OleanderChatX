@@ -2363,11 +2363,7 @@ async def main(page: ft.Page):
                         options=[ft.dropdown.Option(code, tr(label)) for code, label in (
                             ("zh-CN", "language_zh_cn"), ("zh-TW", "language_zh_tw"), ("en", "language_en")
                         )],
-<<<<<<< HEAD
-                        on_change=lambda e: page.run_task(change_language, e.control.value),
-=======
                         on_select=lambda e: page.run_task(change_language, e.control.value),
->>>>>>> 034e8e0 (完成i18n)
                     ),
                     ft.Text(tr("register") if reg_mode else tr("login"), size=16, weight=ft.FontWeight.W_600),
                     server,
@@ -2434,11 +2430,7 @@ async def main(page: ft.Page):
                         ft.dropdown.Option("zh-TW", tr("language_zh_tw")),
                         ft.dropdown.Option("en", tr("language_en")),
                     ],
-<<<<<<< HEAD
-                    on_change=lambda e: page.run_task(change_language, e.control.value),
-=======
                     on_select=lambda e: page.run_task(change_language, e.control.value),
->>>>>>> 034e8e0 (完成i18n)
                 ),
             ),
             section(tr("appearance")),
