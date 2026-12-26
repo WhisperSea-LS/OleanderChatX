@@ -17,7 +17,9 @@
 - 文件直传：仅双方在线时由服务器实时转发，不落盘；分段加密、滑动窗口 + ACK 重传、整文件 SHA-256 校验，上限 100MB，断线后不续传
 - 文本消息 v3 信封（`E3:`）：设备 ID、发送计数器、发送时间戳都进 AAD，服务器改动或重放会被发现；接收端按（好友、设备）记录计数器并丢弃重放。对方是旧版客户端（名片 v2）时自动退回旧信封，仍可互通
 - 离线文本消息排队（7 天，每个收件人最多 500 条，每个发送者最多 100 条），带**投递回执**：客户端存入本地库后才回执，服务器收到回执才删除，连接恰好断开也不会丢；重发的消息靠消息 ID 去重
-- 本地 SQLite 聊天记录（按账号隔离）+ 关键词搜索；好友名片列表以身份密钥加密后随账号存储在 Durable Object，支持多设备同步
+- 本地 SQLite 聊天记录（按账号隔离），使用登录 PIN 经 Argon2id 派生密钥后以 ChaCha20-Poly1305 加密；频道记录按需求保持明文
+- 可在聊天输入 `/card 账号` 发送好友卡片；支持群聊（逐成员端到端加密，成员必须已互为好友）与好友中转频道（不加密，服务器可读）
+- 好友名片列表以身份密钥加密后随账号存储在 Durable Object，支持多设备同步
 - 桌面端托盘驻留（Windows 托盘 / Linux StatusNotifierItem）
 - Android 前台服务保活 + 系统通知
 - 断线指数退避自动重连
@@ -72,9 +74,21 @@ flet run main.py           # 原生窗口
 ### 构建
 
 ```bash
-./build_android.sh         # Android APK，加 -i 可用 adb 安装
+./build_android.sh         # Android release APK（交互式读取 keystore/key 密码）
+./build_android.sh -i      # 构建后用 adb 安装
 ./build_linux.sh           # Linux 桌面版
 ```
+
+Android release APK 使用独立 keystore 签名，默认包名为 `ci.us.lsocean.oleander_chat_x`（可用 `ANDROID_APPLICATION_ID` 覆盖）。包名变更会让 Android 把应用识别为不同应用，旧包名安装的版本不能直接覆盖更新。默认在项目根目录查找 `my-release.jks`，默认 alias 为 `my-key-alias`；可通过环境变量覆盖签名文件路径和 alias。脚本会在终端隐藏提示输入 keystore 密码与 key 密码（两者相同可在第二次提示直接回车），密码不会写入命令行参数或被提交到版本库。请妥善备份 keystore，丢失后无法用同一签名身份发布更新，并限制文件权限（例如 `chmod 600 my-release.jks`）。
+
+```bash
+ANDROID_KEYSTORE_PATH="$HOME/keys/my-release.jks" \
+ANDROID_KEY_ALIAS="my-key-alias" \
+ANDROID_APPLICATION_ID="ci.us.lsocean.oleander_chat_x" \
+./build_android.sh
+```
+
+若 keystore 放在默认位置，可直接运行 `./build_android.sh`；支持 `ARCH` 和 `FLET_ARCH` 的架构覆盖方式不变。
 
 ### 部署后端 Worker
 

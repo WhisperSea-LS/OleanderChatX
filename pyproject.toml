@@ -1,6 +1,6 @@
 [project]
 name = "oleander-chat-x"
-version = "0.1.0"
+version = "1.0.0"
 description = "OleanderChatX"
 requires-python = ">=3.11"
 dependencies = [
@@ -31,12 +31,12 @@ py-modules = ["main", "e2ee", "qrscan", "notify_ext", "data_main", "i18n"]
 [tool.flet]
 # 透明源图压平到不透明平台时使用的底色：iOS、macOS 磁贴、
 # Android 自适应图标背景、Web maskable 与 apple-touch-icon。
-# 当前 icon.png 本身不透明，此色被自身背景盖住；换成透明源图时即生效。
-icon_background = "#FEDCE3"
+# 取新图边缘代表色；当前 icon.png 不透明，此色被自身背景盖住。
+icon_background = "#EACCF0"
 
 [tool.flet.android]
 # Android 自适应图标背景层；显式设置时优先于上面的 icon_background
-adaptive_icon_background = "#FEDCE3"
+adaptive_icon_background = "#EACCF0"
 
 [tool.flet.android.permission]
 "android.permission.INTERNET" = true

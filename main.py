@@ -4,6 +4,8 @@ import re
 import base64
 import hashlib
 import inspect
+import hmac
+import struct
 import shutil
 import secrets
 import sqlite3
@@ -125,6 +127,9 @@ db.execute("CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT)")
 db.execute("CREATE TABLE IF NOT EXISTS send_ctr(me TEXT, acc TEXT, ctr INTEGER, PRIMARY KEY(me, acc))")
 db.execute("CREATE TABLE IF NOT EXISTS seen_ctr(me TEXT, acc TEXT, dev TEXT, ctr INTEGER, PRIMARY KEY(me, acc, dev, ctr))")
 db.execute("CREATE TABLE IF NOT EXISTS seen_mid(me TEXT, mid TEXT, PRIMARY KEY(me, mid))")
+# 本地聊天记录使用登录 PIN 派生的独立密钥加密；频道是唯一例外。
+db.execute("CREATE TABLE IF NOT EXISTS chat_crypto(me TEXT PRIMARY KEY, salt BLOB NOT NULL)")
+db.execute("CREATE TABLE IF NOT EXISTS local_spaces(me TEXT PRIMARY KEY, payload TEXT NOT NULL)")
 db.commit()
 
 
@@ -146,29 +151,74 @@ def claim_legacy_messages(acc: str):
         db.commit()
 
 
-def save_message(friend: str, text: str, is_me: bool, ts: float | None = None):
-    db.execute(
-        "INSERT INTO messages(me, friend, is_me, text, ts) VALUES(?,?,?,?,?)",
-        (_me["acc"], friend, int(is_me), text, ts or time.time()),
-    )
+_history_pin = {"value": ""}
+_HISTORY_PREFIX = "H1:"
+
+
+def _history_key(me: str) -> bytes:
+    pin = _history_pin["value"]
+    if not pin:
+        raise ValueError("本地聊天记录需要重新输入登录 PIN 才能解锁")
+    row = db.execute("SELECT salt FROM chat_crypto WHERE me=?", (me,)).fetchone()
+    if row:
+        salt = bytes(row[0])
+    else:
+        salt = secrets.token_bytes(16)
+        db.execute("INSERT OR IGNORE INTO chat_crypto(me, salt) VALUES(?,?)", (me, salt))
+        db.commit()
+        salt = bytes(db.execute("SELECT salt FROM chat_crypto WHERE me=?", (me,)).fetchone()[0])
+    from argon2.low_level import Type, hash_secret_raw
+    return hash_secret_raw(pin.encode("utf-8"), salt, time_cost=2, memory_cost=32768,
+                           parallelism=1, hash_len=32, type=Type.ID)
+
+
+def _history_encrypt(me: str, text: str) -> str:
+    key = _history_key(me)
+    nonce = secrets.token_bytes(12)
+    aad = ("ocx-history-v1|" + me).encode()
+    return _HISTORY_PREFIX + base64.b64encode(nonce + e2ee.ChaCha20Poly1305(key).encrypt(nonce, text.encode("utf-8"), aad)).decode("ascii")
+
+
+def _history_decrypt(me: str, value: str) -> str:
+    if not value.startswith(_HISTORY_PREFIX):
+        # One-time migration of legacy plaintext rows after PIN unlock.
+        return value
+    raw = base64.b64decode(value[len(_HISTORY_PREFIX):], validate=True)
+    nonce, ciphertext = raw[:12], raw[12:]
+    return e2ee.ChaCha20Poly1305(_history_key(me)).decrypt(nonce, ciphertext, ("ocx-history-v1|" + me).encode()).decode("utf-8")
+
+
+def save_message(friend: str, text: str, is_me: bool, ts: float | None = None, *, plaintext: bool = False):
+    me = _me["acc"]
+    stored = text if plaintext else _history_encrypt(me, text)
+    db.execute("INSERT INTO messages(me, friend, is_me, text, ts) VALUES(?,?,?,?,?)",
+               (me, friend, int(is_me), stored, ts or time.time()))
     db.commit()
 
 
 def load_history(friend: str, limit: int = 200) -> list[tuple[bool, str]]:
-    rows = db.execute(
-        "SELECT is_me, text FROM messages WHERE me=? AND friend=? "
-        "ORDER BY ts DESC, id DESC LIMIT ?",
-        (_me["acc"], friend, limit),
-    ).fetchall()
-    return [(bool(m), t) for m, t in reversed(rows)]
+    rows = db.execute("SELECT id, is_me, text FROM messages WHERE me=? AND friend=? ORDER BY ts DESC, id DESC LIMIT ?",
+                      (_me["acc"], friend, limit)).fetchall()
+    result = []
+    for row_id, is_me, value in reversed(rows):
+        plain = _history_decrypt(_me["acc"], value)
+        if not value.startswith(_HISTORY_PREFIX) and not friend.startswith("channel:"):
+            db.execute("UPDATE messages SET text=? WHERE id=?", (_history_encrypt(_me["acc"], plain), row_id))
+        result.append((bool(is_me), plain))
+    db.commit()
+    return result
 
 
 def last_of(friend: str) -> tuple[str, float]:
-    row = db.execute(
-        "SELECT text, ts FROM messages WHERE me=? AND friend=? ORDER BY ts DESC, id DESC LIMIT 1",
-        (_me["acc"], friend),
-    ).fetchone()
-    return (display_text(row[0]), row[1] or 0) if row else ("", 0)
+    row = db.execute("SELECT text, ts FROM messages WHERE me=? AND friend=? ORDER BY ts DESC, id DESC LIMIT 1",
+                     (_me["acc"], friend)).fetchone()
+    if not row:
+        return "", 0
+    try:
+        text = row[0] if friend.startswith("channel:") else _history_decrypt(_me["acc"], row[0])
+    except Exception:
+        text = "🔒 已加密的本地记录"
+    return display_text(text), row[1] or 0
 
 
 def search_messages(q: str, limit: int = 50) -> list[tuple[str, str, float]]:
@@ -457,6 +507,25 @@ async def main(page: ft.Page):
     _recv_task: asyncio.Task | None = None
     _dialog = {"d": None}
     pending_friend_requests: dict[str, dict] = {}
+    groups: dict[str, list[str]] = {}
+    channels: dict[str, list[str]] = {}
+
+    def save_spaces():
+        raw = json.dumps({"groups": groups, "channels": channels}, ensure_ascii=False, separators=(",", ":"))
+        encrypted = _history_encrypt(oleander_data.acc, raw)
+        db.execute("INSERT OR REPLACE INTO local_spaces(me, payload) VALUES(?,?)", (oleander_data.acc, encrypted))
+        db.commit()
+
+    def load_spaces():
+        row = db.execute("SELECT payload FROM local_spaces WHERE me=?", (oleander_data.acc,)).fetchone()
+        if not row:
+            return
+        try:
+            payload = json.loads(_history_decrypt(oleander_data.acc, row[0]))
+            groups.clear(); groups.update({str(k): list(v) for k, v in payload.get("groups", {}).items()})
+            channels.clear(); channels.update({str(k): list(v) for k, v in payload.get("channels", {}).items()})
+        except Exception as ex:
+            print("OLEANDER: local spaces unavailable", repr(ex), flush=True)
 
     # ---------------- 后台运行 / 通知 / 托盘 ----------------
     def open_chat_from_notification(acc: str):
@@ -509,6 +578,13 @@ async def main(page: ft.Page):
                 toast(tr("login_fields_required"))
             return False
         try:
+            if login_pin.get("value"):
+                _history_pin["value"] = login_pin["value"]
+            elif getattr(oleander_data, "_pin", ""):
+                _history_pin["value"] = oleander_data._pin
+            if not _history_pin["value"] and not silent:
+                toast("请输入 PIN 才能解锁本地加密聊天记录")
+                return False
             await oleander_data.close()
             await oleander_data.connect()
             if register:
@@ -517,6 +593,7 @@ async def main(page: ft.Page):
                 await oleander_data.login(s["account"], login_pin["value"])
             set_current_account(oleander_data.acc)
             claim_legacy_messages(oleander_data.acc)
+            load_spaces()
             await setup_identity()
             login_pin["value"] = ""
             for raw_card in contact_cards(oleander_data.acc):
@@ -663,10 +740,63 @@ async def main(page: ft.Page):
         if mid and mid_seen(oleander_data.acc, mid):
             return  # 服务器因没收到回执而重发的，已经处理过
         friend_acc = await resolve_acc(friend_uid)
-        if str(data).startswith(CTRL):
-            return  # contact cards, not server-mediated friend requests, establish trust
+        if str(data).startswith(e2ee.PREFIX3):
+            try:
+                opened = await open_envelope(friend_acc, str(data), msg.get("ts"))
+                if not opened:
+                    return
+                plain = opened[0]
+                if plain.startswith(CTRL):
+                    payload = json.loads(plain[len(CTRL):])
+                    if payload.get("kind") == "group":
+                        card = e2ee.parse_card(json.dumps(payload.get("card") or {}, ensure_ascii=False))
+                        members = sorted(set(str(x) for x in payload.get("members", [])))
+                        if card["account"] != friend_acc or friend_acc not in oleander_data.friend or any(
+                                member != oleander_data.acc and member not in oleander_data.friend for member in members):
+                            return
+                        group_id = "group:" + str(payload.get("id", ""))
+                        if oleander_data.acc not in members or not payload.get("id"):
+                            return
+                        groups[group_id] = members
+                        save_spaces()
+                        add_message(group_id, f"{friend_acc}: {payload.get('text', '')}", False, msg.get("ts", 0) / 1000)
+                    if mid:
+                        mid_add(oleander_data.acc, mid)
+                    return
+                if friend_acc not in oleander_data.friend:
+                    return
+                add_message(friend_acc, plain, False, opened[1] or (msg.get("ts", 0) / 1000))
+                if mid:
+                    mid_add(oleander_data.acc, mid)
+                return
+            except Exception as ex:
+                print("OLEANDER: invalid encrypted message", repr(ex), flush=True)
+                return
+        if str(data).startswith("OCX-CHANNEL:"):
+            if friend_acc not in oleander_data.friend:
+                return
+            try:
+                channel_msg = json.loads(str(data)[len("OCX-CHANNEL:"):])
+                name = str(channel_msg.get("channel", ""))
+                channels.setdefault(name, sorted({oleander_data.acc, friend_acc}))
+                save_spaces()
+                if friend_acc in channels[name]:
+                    add_message("channel:" + name, f"{friend_acc}: {channel_msg.get('text', '')}", False, msg.get("ts", 0) / 1000)
+            except Exception:
+                pass
+            return
         if friend_acc not in oleander_data.friend:
             return  # 好友需双方确认；非好友发来的聊天消息一律丢弃
+        if str(data).startswith("OCX-CARD:"):
+            try:
+                card = e2ee.parse_card(str(data)[len("OCX-CARD:"):])
+                text = "OCX-CARD:" + json.dumps(card, ensure_ascii=False, separators=(",", ":"))
+                add_message(friend_acc, text, False, msg.get("ts", 0) / 1000)
+            except Exception:
+                pass
+            if mid:
+                mid_add(oleander_data.acc, mid)
+            return
         server_ts = msg.get("ts")  # 服务器时间戳（毫秒）
         got = await open_envelope(friend_acc, str(data), server_ts)
         if got is not None:  # None = 重放，静默丢弃
@@ -1033,7 +1163,7 @@ async def main(page: ft.Page):
                 await notifier.notify_message(acc, display_text(text))
 
     async def on_send(friend: str, text: str) -> bool:
-        """成功交给服务器（已投递或已排队）返回 True；任何失败返回 False，由调用方决定如何处理。"""
+        """成功交给服务器（已投递或已排队）返回 True；频道不加密，其余会话端到端加密。"""
         if not connected:
             toast("未连接服务器，消息未送达")
             return False
@@ -1041,14 +1171,44 @@ async def main(page: ft.Page):
             toast("加密密钥未就绪，消息未发送")
             return False
         try:
+            if friend.startswith("channel:"):
+                channel_name = friend.split(":", 1)[1]
+                recipients = channels.get(channel_name, [oleander_data.acc])
+                if not recipients:
+                    toast("频道没有订阅者")
+                    return False
+                if any(recipient != oleander_data.acc and recipient not in oleander_data.friend for recipient in recipients):
+                    toast("频道订阅者列表已失效，仅允许好友接收")
+                    return False
+                data = "OCX-CHANNEL:" + json.dumps({"channel": channel_name, "from": oleander_data.acc, "text": text}, ensure_ascii=False)
+                for recipient in recipients:
+                    if recipient != oleander_data.acc:
+                        await oleander_data.send_msg(oleander_data.acc2uid(recipient), data)
+                return True
+            if friend.startswith("group:"):
+                members = groups.get(friend, [])
+                if not members:
+                    toast("群成员信息不存在，请重新创建群聊")
+                    return False
+                for recipient in members:
+                    if recipient == oleander_data.acc:
+                        continue
+                    their = await ensure_peer_key(recipient)
+                    card = oleander_data.get_contact(recipient) or {}
+                    payload = {"kind": "group", "id": friend[6:], "sender": oleander_data.acc,
+                               "members": members, "card": own_contact_card(), "text": text}
+                    secure = e2ee.encrypt_v3(keys["sk"], keys["pk"], their,
+                        CTRL + json.dumps(payload, ensure_ascii=False, separators=(",", ":")), device_id(),
+                        next_send_ctr(oleander_data.acc, recipient), int(time.time() * 1000))
+                    await oleander_data.send_msg(oleander_data.acc2uid(recipient), secure)
+                return True
             their = await ensure_peer_key(friend)
             card = oleander_data.get_contact(friend) or {}
             if int(card.get("version", 2)) >= 3:
-                # 对方的名片是 v3，说明它是新版客户端：用带设备 ID / 计数器 / 时间戳的 E3 信封
                 data = e2ee.encrypt_v3(keys["sk"], keys["pk"], their, text, device_id(),
                                        next_send_ctr(oleander_data.acc, friend), int(time.time() * 1000))
             else:
-                data = e2ee.encrypt(keys["sk"], keys["pk"], their, text)  # 旧版对端：只能发旧信封
+                data = e2ee.encrypt(keys["sk"], keys["pk"], their, text)
             r = await oleander_data.send_msg(oleander_data.acc2uid(friend), data)
             if r == "queued":
                 toast("对方当前不在线，消息已排队")
@@ -1087,6 +1247,9 @@ async def main(page: ft.Page):
         await oleander_data.set_settings(st)
         oleander_data.identity = None
         login_pin["value"] = ""
+        _history_pin["value"] = ""
+        groups.clear()
+        channels.clear()
         oleander_data.friend = []
         oleander_data.peer_cards.clear()
         oleander_data._uid_to_acc.clear()
@@ -1156,7 +1319,7 @@ async def main(page: ft.Page):
             toast(f"请在浏览器打开 {url}：{err_text(ex)}")
 
     def add_message(friend: str, text: str, is_me: bool, ts: float | None = None):
-        save_message(friend, text, is_me, ts)
+        save_message(friend, text, is_me, ts, plaintext=friend.startswith("channel:"))
         if ui["msg_list"] is not None and state.friend == friend:
             ui["msg_list"].controls.append(bubble(text, is_me, is_wide()))
             page.update()
@@ -1649,6 +1812,17 @@ async def main(page: ft.Page):
 
     def bubble(text: str, is_me: bool, wide: bool) -> ft.Control:
         pane_w = (page.width or 800) - (400 if wide else 0)
+        if text.startswith("OCX-CARD:"):
+            try:
+                card = e2ee.parse_card(text[len("OCX-CARD:"):])
+                return ft.Row(controls=[ft.Card(content=ft.Container(padding=12, content=ft.Column(tight=True, controls=[
+                    ft.Text("好友名片", weight=ft.FontWeight.W_600),
+                    ft.Text(card.get("nickname") or card["account"]),
+                    ft.Text(card["account"], size=12),
+                    ft.TextButton("导入名片", on_click=lambda e, raw=text[len("OCX-CARD:"):]: add_friend_dialog(prefill=raw)),
+                ])))], alignment=ft.MainAxisAlignment.END if is_me else ft.MainAxisAlignment.START)
+            except Exception:
+                text = "⚠️ 无效好友名片"
         meta = parse_file_text(text)
         if meta is not None:
             path = str(meta.get("path") or "")
@@ -1911,6 +2085,62 @@ async def main(page: ft.Page):
         state.friend = name
         refresh()
 
+    def create_group_dialog(e=None):
+        field = ft.TextField(label="群名称")
+        members = ft.TextField(label="成员账号（逗号分隔；必须已互为好友）")
+        def create(_):
+            name = (field.value or "群聊").strip()[:40]
+            selected = sorted(set([oleander_data.acc] + [x.strip().lower() for x in (members.value or "").split(",") if x.strip()]))
+            missing = [x for x in selected if x != oleander_data.acc and x not in oleander_data.friend]
+            if missing:
+                toast("群成员必须互为好友：" + ", ".join(missing))
+                return
+            group_id = "group:" + secrets.token_hex(8)
+            groups[group_id] = selected
+            save_spaces()
+            close_dialog()
+            state.friend = group_id
+            page.run_task(announce_group, group_id, name, selected)
+            refresh()
+        async def announce_group(group_id, name, selected):
+            for acc in selected:
+                if acc == oleander_data.acc:
+                    continue
+                try:
+                    their = await ensure_peer_key(acc)
+                    payload = {"kind":"group", "id":group_id[6:], "sender":oleander_data.acc,
+                               "members":selected, "card":own_contact_card(), "data":envelope}
+                    secure = e2ee.encrypt_v3(keys["sk"], keys["pk"], their,
+                        CTRL + json.dumps(payload, ensure_ascii=False, separators=(",", ":")), device_id(),
+                        next_send_ctr(oleander_data.acc, acc), int(time.time() * 1000))
+                    await oleander_data.send_msg(oleander_data.acc2uid(acc), secure)
+                except Exception as ex:
+                    toast(f"通知 {acc} 失败：{err_text(ex)}")
+        open_dialog(ft.AlertDialog(title=ft.Text("创建群聊"), content=ft.Column(width=320,tight=True,controls=[field,members]),
+                                   actions=[ft.TextButton("取消",on_click=close_dialog),ft.TextButton("创建",on_click=create)]))
+
+    def create_channel_dialog(e=None):
+        name = ft.TextField(label="频道名称")
+        subs = ft.TextField(label="订阅好友账号（逗号分隔）")
+        def create(_):
+            channel = (name.value or "").strip()[:40]
+            selected = sorted(set([oleander_data.acc] + [x.strip().lower() for x in (subs.value or "").split(",") if x.strip()]))
+            if not channel:
+                toast("请填写频道名称")
+                return
+            if any(x != oleander_data.acc and x not in oleander_data.friend for x in selected):
+                toast("频道订阅者必须是好友")
+                return
+            key = "channel:" + channel
+            channels[channel] = selected
+            save_spaces()
+            close_dialog()
+            state.friend = key
+            refresh()
+            toast("频道消息不加密，服务器和中转好友都可读取")
+        open_dialog(ft.AlertDialog(title=ft.Text("创建频道（不加密）"),content=ft.Column(width=320,tight=True,controls=[name,subs]),
+                                   actions=[ft.TextButton("取消",on_click=close_dialog),ft.TextButton("创建",on_click=create)]))
+
     def close_chat(e=None):
         state.friend = None
         refresh()
@@ -1934,6 +2164,9 @@ async def main(page: ft.Page):
         for f in oleander_data.friend:
             last, ts = last_of(str(f))
             rows.append((str(f), last, ts))
+        for f in list(groups) + ["channel:" + n for n in channels]:
+            last, ts = last_of(f)
+            rows.append((f, last or ("频道 · 不加密" if f.startswith("channel:") else "群聊 · 好友成员"), ts))
         rows.sort(key=lambda r: (-r[2], r[0]))  # 最近聊过的排前面
 
         def tile(f: str, last: str, ts: float) -> ft.Control:
@@ -2016,12 +2249,19 @@ async def main(page: ft.Page):
                 ),
             )
         )
+        controls.append(ft.Row(wrap=True, controls=[
+            ft.TextButton("建群", icon=ft.Icons.GROUP_ADD, on_click=create_group_dialog),
+            ft.TextButton("建频道（不加密）", icon=ft.Icons.CAMPAIGN, on_click=create_channel_dialog),
+        ]))
         controls.append(items)
         return ft.Column(expand=True, spacing=0, controls=controls)
 
     def chat_view(wide: bool) -> ft.Control:
         friend = state.friend
         assert friend is not None
+        is_channel = friend.startswith("channel:")
+        is_group = friend.startswith("group:")
+        title = ("📢 " + friend[8:] + " · 明文频道") if is_channel else (("👥 " + friend[6:14] + " · 群聊") if is_group else friend)
 
         msg_list = ft.ListView(
             expand=True,
@@ -2034,7 +2274,7 @@ async def main(page: ft.Page):
 
         field = ft.TextField(
             value=drafts.get(friend, ""),
-            hint_text="输入消息…",
+            hint_text="频道消息不加密" if is_channel else ("群成员均为好友" if is_group else "输入消息…"),
             expand=True,
             filled=True,
             border_radius=24,
@@ -2050,6 +2290,14 @@ async def main(page: ft.Page):
             text = (field.value or "").strip()
             if not text:
                 return
+            if text.startswith("/card "):
+                target = text[6:].strip().lower()
+                cards = [e2ee.parse_card(raw) for raw in contact_cards(oleander_data.acc)]
+                card = next((item for item in cards if item.get("account") == target), None)
+                if not card:
+                    toast("找不到这位好友的本地名片")
+                    return
+                text = "OCX-CARD:" + json.dumps(card, ensure_ascii=False, separators=(",", ":"))
             if len(text.encode("utf-8")) > MAX_MSG_BYTES:
                 toast(f"消息太长了（上限约 {MAX_MSG_BYTES} 字节，中文约 {MAX_MSG_BYTES // 3} 字）")
                 return
@@ -2058,7 +2306,14 @@ async def main(page: ft.Page):
             page.update()
             # 先发送，成功才进聊天记录；失败把原文放回输入框，不留下"已发送"的假记录
             if await on_send(friend, text):
-                add_message(friend, text, True)
+                local_text = text
+                if text.startswith("OCX-CARD:"):
+                    try:
+                        card_obj = e2ee.parse_card(text[len("OCX-CARD:"):])
+                        local_text = f"👤 好友名片：{card_obj.get('nickname') or card_obj['account']} · {card_obj['account']}"
+                    except Exception:
+                        local_text = "⚠️ 无效好友名片"
+                add_message(friend, local_text, True)
             else:
                 field.value = text
                 drafts[friend] = text
@@ -2209,7 +2464,7 @@ async def main(page: ft.Page):
                     content=ft.Row(
                         alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
                         controls=[
-                            ft.Text(friend, size=18, weight=ft.FontWeight.W_600),
+                            ft.Text(title, size=18, weight=ft.FontWeight.W_600),
                             ft.Row(
                                 tight=True,
                                 spacing=0,
